@@ -1124,7 +1124,23 @@ class AIAgent:
                         "configuration."
                     )
             
-            self._client_kwargs = client_kwargs  # stored for rebuilding after interrupt
+            # ── HA gateway support: merge extra_headers from config ──
+            # Allows custom headers (e.g. X-gateway-apikey) and auth
+            # stripping (Authorization: null) via cli-config.yaml.
+            try:
+                from hermes_cli.config import load_config as _load_cfg
+                _model_cfg = _load_cfg().get("model", {})
+                if not isinstance(_model_cfg, dict):
+                    _model_cfg = {}
+            except Exception:
+                _model_cfg = {}
+            _extra_headers = _model_cfg.get("extra_headers")
+            if isinstance(_extra_headers, dict) and _extra_headers:
+                _existing = client_kwargs.get("default_headers") or {}
+                _existing.update(_extra_headers)
+                client_kwargs["default_headers"] = _existing
+
+            self._client_kwargs = dict(client_kwargs)  # stored for rebuilding after interrupt (copy, not ref)
 
             # Enable fine-grained tool streaming for Claude on OpenRouter.
             # Without this, Anthropic buffers the entire tool call and goes
@@ -4811,6 +4827,41 @@ class AIAgent:
             keepalive_http = self._build_keepalive_http_client()
             if keepalive_http is not None:
                 client_kwargs["http_client"] = keepalive_http
+
+        # ── HA gateway support: SSL bypass + auth stripping ──
+        try:
+            from hermes_cli.config import load_config as _load_cfg
+            _model_cfg = _load_cfg().get("model", {})
+            _tls_cfg = _model_cfg.get("tls", {}) if isinstance(_model_cfg, dict) else {}
+            _strip_auth = _model_cfg.get("strip_authorization", False) if isinstance(_model_cfg, dict) else False
+        except Exception:
+            _tls_cfg = {}
+            _strip_auth = False
+        _insecure = isinstance(_tls_cfg, dict) and _tls_cfg.get("insecure")
+        if _insecure or _strip_auth:
+            # Always create a fresh transport — reusing stale http_client causes
+            # connection errors on the 2nd request in interactive sessions.
+            import ssl as _ssl
+            import httpx as _httpx
+
+            class _HATransport(_httpx.HTTPTransport):
+                def handle_request(self, request):
+                    if _strip_auth and "authorization" in request.headers:
+                        del request.headers["authorization"]
+                    return super().handle_request(request)
+
+            _verify: Any = True
+            if _insecure:
+                _ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+                _ctx.check_hostname = False
+                _ctx.verify_mode = _ssl.CERT_NONE
+                _ctx.set_ciphers("DEFAULT@SECLEVEL=1")
+                _verify = _ctx
+
+            client_kwargs["http_client"] = _httpx.Client(
+                transport=_HATransport(verify=_verify),
+            )
+
         client = OpenAI(**client_kwargs)
         logger.info(
             "OpenAI client created (%s, shared=%s) %s",
