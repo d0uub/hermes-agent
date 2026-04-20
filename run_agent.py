@@ -1123,8 +1123,8 @@ class AIAgent:
                         "select a provider, or run `hermes setup` for first-time "
                         "configuration."
                     )
-            
-            self._client_kwargs = client_kwargs  # stored for rebuilding after interrupt
+
+            self._client_kwargs = dict(client_kwargs)  # stored for rebuilding after interrupt (copy, not ref)
 
             # Enable fine-grained tool streaming for Claude on OpenRouter.
             # Without this, Anthropic buffers the entire tool call and goes
@@ -4811,6 +4811,25 @@ class AIAgent:
             keepalive_http = self._build_keepalive_http_client()
             if keepalive_http is not None:
                 client_kwargs["http_client"] = keepalive_http
+
+        # ── Qwen Web (chat.qwen.ai) support: custom transport ──
+        if self.provider == "qwen-web" or "chat.qwen.ai" in str(client_kwargs.get("base_url", "")):
+            import httpx as _httpx
+            from hermes_cli.qwen_web import QwenWebTransport
+
+            _jwt = os.getenv("QWEN_WEB_TOKEN", "") or client_kwargs.get("api_key", "")
+            if not _jwt or _jwt == "qwen-web-via-transport":
+                raise RuntimeError(
+                    "Qwen Web requires a JWT token. Set QWEN_WEB_TOKEN env var "
+                    "or use `hermes model` to configure. Get the token from "
+                    "chat.qwen.ai → browser DevTools → Application → Local Storage → token"
+                )
+            transport = QwenWebTransport(jwt_token=_jwt)
+            client_kwargs["http_client"] = _httpx.Client(transport=transport)
+            # Ensure base_url points to our fake /v1 endpoint
+            client_kwargs["base_url"] = "https://chat.qwen.ai/v1"
+            client_kwargs["api_key"] = "qwen-web-via-transport"
+
         client = OpenAI(**client_kwargs)
         logger.info(
             "OpenAI client created (%s, shared=%s) %s",
